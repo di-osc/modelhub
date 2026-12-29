@@ -44,6 +44,31 @@ enum Command {
         #[arg(long, value_parser = parse_download_backend)]
         backend: Option<Backend>,
     },
+    /// Pin a revision and download only the selected files. Prints the snapshot path.
+    Snapshot {
+        /// Model or dataset identifier, for example `org/name`.
+        repo_id: String,
+        #[arg(long, value_parser = parse_download_backend)]
+        backend: Backend,
+        #[arg(long, default_value = "model", value_parser = parse_repo_type)]
+        repo_type: RepoKind,
+        /// Commit, branch or tag. Named revisions are pinned on first success.
+        #[arg(short, long)]
+        revision: Option<String>,
+        /// Include matching repository-relative paths. Repeatable.
+        #[arg(long)]
+        include: Vec<String>,
+        /// Exclude matching paths even if included. Repeatable.
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Only check the local cache. Fail if the selection is incomplete.
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(short = 'j', long, default_value_t = 4, value_parser = parse_jobs)]
+        jobs: usize,
+    },
     /// List models and datasets cached by modelhub and by every supported backend.
     List {
         /// Modelhub cache to scan (defaults to `$HOME/.cache/modelhub`).
@@ -308,6 +333,36 @@ fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Snapshot {
+            repo_id,
+            backend,
+            repo_type,
+            revision,
+            include,
+            exclude,
+            offline,
+            cache_dir,
+            jobs,
+        } => {
+            let mut options = modelhub::SnapshotOptions::new(repo_id, backend)
+                .include(include)
+                .exclude(exclude);
+            options.kind = repo_type;
+            options.revision = revision;
+            if let Some(root) = cache_dir {
+                options.cache_root = root;
+            }
+            options.jobs = jobs;
+            options.progress = true;
+            let snapshot = if offline {
+                modelhub::cached_snapshot(&options)?
+                    .ok_or_else(|| anyhow::anyhow!("requested snapshot is not available offline"))?
+            } else {
+                runtime()?.block_on(modelhub::snapshot(&options))?
+            };
+            println!("{}", snapshot.path.display());
+            Ok(())
+        }
         Command::Download {
             repo_id,
             file,

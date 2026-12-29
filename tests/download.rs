@@ -778,3 +778,345 @@ fn interrupted_huggingface_download_resumes_across_a_redirect() {
     );
     fs::remove_dir_all(&root).unwrap();
 }
+
+const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
+
+fn selected(root: &Path, backend: Backend) -> modelhub::SnapshotOptions {
+    let mut options = modelhub::SnapshotOptions::new("acme/demo", backend);
+    options.cache_root = root.join("cache");
+    options
+}
+
+fn fetch(options: &modelhub::SnapshotOptions) -> anyhow::Result<modelhub::Snapshot> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(modelhub::snapshot(options))
+}
+
+fn hf_listing() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "sha": COMMIT,
+        "siblings": [
+            {"rfilename":"config.json","size":2},
+            {"rfilename":"model.bin","size":3,"lfs":{"sha256":sha256_hex(b"abc"),"size":3}},
+            {"rfilename":"unused.bin","size":4},
+            {"rfilename":"sub/data.json","size":3}
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn snapshot_expands_on_the_original_commit_and_checks_subsets_offline() {
+    use modelhub::{ListOptions, RepoStatus, cached_snapshot, list};
+    let root = temp_root("snapshot-expand");
+    let mock = MockHub::start(vec![
+        (
+            "/api/models/acme/demo/revision/main?".into(),
+            200,
+            hf_listing(),
+        ),
+        (
+            format!("/api/models/acme/demo/revision/{COMMIT}?"),
+            200,
+            hf_listing(),
+        ),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/config.json"),
+            200,
+            b"{}".to_vec(),
+        ),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/model.bin"),
+            200,
+            b"abc".to_vec(),
+        ),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/sub/data.json"),
+            200,
+            b"123".to_vec(),
+        ),
+    ]);
+    with_hub(&mock, &root, || {
+        let all = selected(&root, Backend::HuggingFace);
+        let config = all.clone().include(["config.json"]);
+        assert!(cached_snapshot(&config).unwrap().is_none());
+        assert!(!all.cache_root.exists());
+        let first = fetch(&config).unwrap();
+        assert_eq!(first.revision, COMMIT);
+        assert_eq!(first.files, ["config.json"]);
+        assert_eq!(mock.requests().len(), 2);
+        assert_eq!(cached_snapshot(&config).unwrap().unwrap(), first);
+        assert_eq!(fetch(&config).unwrap(), first);
+        assert!(fetch(&config.clone().include(["missing.txt"])).is_err());
+        assert!(cached_snapshot(&all).unwrap().is_none());
+        assert_eq!(mock.requests().len(), 2);
+        let expanded = all
+            .clone()
+            .include(["*.json", "*.bin"])
+            .exclude(["unused*"]);
+        let second = fetch(&expanded).unwrap();
+        assert_eq!(second.path, first.path);
+        assert_eq!(second.files, ["config.json", "model.bin", "sub/data.json"]);
+        assert_eq!(fs::read(second.path.join("model.bin")).unwrap(), b"abc");
+        assert!(!second.path.join("unused.bin").exists());
+        assert!(!root.join("hf-native").exists());
+        assert!(mock.requests()[2].contains(COMMIT));
+        assert_eq!(mock.requests().len(), 5);
+        let list_opts = ListOptions {
+            cache_root: all.cache_root.clone(),
+            check: true,
+            ..ListOptions::default()
+        };
+        assert_eq!(
+            list(&list_opts).unwrap()[0].status,
+            Some(RepoStatus::Incomplete {
+                present: 3,
+                total: 4
+            })
+        );
+        assert_eq!(
+            cached_snapshot(&expanded.clone().revision(COMMIT))
+                .unwrap()
+                .unwrap(),
+            second
+        );
+        fs::write(second.path.join("sub/data.json"), "x").unwrap();
+        assert!(cached_snapshot(&expanded).unwrap().is_none());
+        assert_eq!(cached_snapshot(&config).unwrap().unwrap(), first);
+        assert_eq!(mock.requests().len(), 5);
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_resolves_modelscope_tag_and_resumes_before_pinning() {
+    let root = temp_root("snapshot-ms");
+    let mock = MockHub::start_with(move |stream, request, path| {
+        if path == "/api/v1/models/acme/demo/revisions" {
+            let body = serde_json::json!({"Success":true,"Data":{"RevisionMap":{
+                "Branches":[], "Tags":[{"Revision":"v1","Sha":COMMIT}]
+            }}});
+            respond(stream, 200, body.to_string().as_bytes());
+        } else if path
+            == format!("/api/v1/models/acme/demo/repo/files?Recursive=true&Revision={COMMIT}")
+        {
+            let body = serde_json::json!({"Success":true,"Data":{"Files":[
+                {"Path":"data","Size":6,"Revision":"older","Sha256":sha256_hex(b"abcdef")},
+                {"Path":"skip","Size":12}
+            ]}});
+            respond(stream, 200, body.to_string().as_bytes());
+        } else if path == format!("/api/v1/models/acme/demo/repo?Revision={COMMIT}&FilePath=data") {
+            if request_header(request, "range") == Some("bytes=3-") {
+                respond_with(stream, 206, 3, "Content-Range: bytes 3-5/6\r\n", b"def");
+            } else {
+                respond_with(stream, 200, 6, "", b"abc");
+            }
+        } else {
+            respond(stream, 404, b"wrong revision");
+        }
+    });
+    with_hub(&mock, &root, || {
+        let options = selected(&root, Backend::ModelScope)
+            .revision("v1")
+            .include(["data"]);
+        assert!(fetch(&options).is_err());
+        assert!(modelhub::cached_snapshot(&options).unwrap().is_none());
+        let local = fetch(&options).unwrap();
+        assert_eq!(local.revision, COMMIT);
+        assert_eq!(fs::read(local.path.join("data")).unwrap(), b"abcdef");
+        assert_eq!(fetch(&options).unwrap(), local);
+        assert_eq!(mock.requests().len(), 6);
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_rejects_unsafe_inputs_and_wrong_commits() {
+    let root = temp_root("snapshot-unsafe");
+    let mock = MockHub::start(vec![
+        (
+            "/api/models/acme/demo/revision/main?".into(),
+            200,
+            serde_json::to_vec(&serde_json::json!({
+                "sha":COMMIT, "siblings":[{"rfilename":"../escape", "size":2}]
+            }))
+            .unwrap(),
+        ),
+        ("/api/models/acme/demo/revision/".into(), 200, hf_listing()),
+    ]);
+    with_hub(&mock, &root, || {
+        let opts = selected(&root, Backend::HuggingFace);
+        assert!(fetch(&opts.clone().include(["["])).is_err());
+        assert!(fetch(&opts.clone().revision("../bad")).is_err());
+        assert_eq!(mock.requests().len(), 0);
+        assert!(fetch(&opts).is_err());
+        assert!(fetch(&opts.clone().revision("f".repeat(40))).is_err());
+        assert!(fetch(&opts.clone().revision(COMMIT).include(["missing"])).is_err());
+        assert!(modelhub::cached_snapshot(&opts).unwrap().is_none());
+        assert_eq!(mock.requests().len(), 3);
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_concurrent_callers_share_one_download() {
+    let root = temp_root("snapshot-lock");
+    let mock = MockHub::start(vec![
+        (
+            "/api/models/acme/demo/revision/main?".into(),
+            200,
+            hf_listing(),
+        ),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/config.json"),
+            200,
+            b"{}".to_vec(),
+        ),
+    ]);
+    with_hub(&mock, &root, || {
+        let opts = selected(&root, Backend::HuggingFace).include(["config.json"]);
+        let (a, b) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::join!(modelhub::snapshot(&opts), modelhub::snapshot(&opts)) });
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(mock.requests().len(), 2);
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_keeps_an_older_whole_download_available_offline() {
+    let root = temp_root("snapshot-legacy");
+    let old = "a".repeat(40);
+    let repo = root.join("cache/models/acme--demo");
+    let previous = repo.join("huggingface/snapshots").join(&old);
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(previous.join("old.json"), b"{}").unwrap();
+    let record = serde_json::json!({"version":1, "kind":"model", "backends":{
+        "huggingface":{"revision":old,"files":{"old.json":2}}
+    }})
+    .to_string();
+    fs::write(repo.join(".modelhub-manifest.json"), &record).unwrap();
+    fs::write(repo.join(".modelhub-model-id"), "").unwrap();
+    let mock = MockHub::start(vec![
+        (
+            "/api/models/acme/demo/revision/main?".into(),
+            200,
+            hf_listing(),
+        ),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/config.json"),
+            200,
+            b"{}".to_vec(),
+        ),
+    ]);
+    with_hub(&mock, &root, || {
+        let opts = selected(&root, Backend::HuggingFace);
+        let new = fetch(&opts.clone().include(["config.json"])).unwrap();
+        assert_eq!(new.revision, COMMIT);
+        assert_eq!(
+            modelhub::cached_snapshot(&opts.revision(old))
+                .unwrap()
+                .unwrap()
+                .path,
+            previous
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".modelhub-manifest.json")).unwrap(),
+            record
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".modelhub-model-id")).unwrap(),
+            "acme/demo"
+        );
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_repairs_damaged_links_without_writing_through_other_links() {
+    let root = temp_root("snapshot-repair");
+    let mock = MockHub::start(vec![
+        ("/api/models/acme/demo/revision/".into(), 200, hf_listing()),
+        (
+            format!("/acme/demo/resolve/{COMMIT}/model.bin"),
+            200,
+            b"abc".to_vec(),
+        ),
+    ]);
+    with_hub(&mock, &root, || {
+        let options = selected(&root, Backend::HuggingFace).include(["model.bin"]);
+        let file = fetch(&options).unwrap().path.join("model.bin");
+        let blob = options
+            .cache_root
+            .join("blobs/sha256")
+            .join(sha256_hex(b"abc"));
+        let other = root.join("other");
+        fs::hard_link(&file, &other).unwrap();
+        fs::write(&file, b"x").unwrap();
+        fs::write(&blob, b"x").unwrap();
+        assert!(modelhub::cached_snapshot(&options).unwrap().is_none());
+        let repaired = fetch(&options).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"x");
+        assert_eq!(fs::read(&file).unwrap(), b"abc");
+        assert_eq!(fs::read(blob).unwrap(), b"abc");
+        assert_eq!(modelhub::cached_snapshot(&options).unwrap(), Some(repaired));
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn snapshot_rejects_colliding_escaped_repository_names() {
+    let root = temp_root("snapshot-marker");
+    let repo = root.join("cache/models/a--b--c");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join(".modelhub-model-id"), "a/b--c").unwrap();
+    let mut options = modelhub::SnapshotOptions::new("a--b/c", Backend::ModelScope);
+    options.cache_root = root.join("cache");
+    assert!(modelhub::cached_snapshot(&options).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dataset_snapshot_requires_a_full_commit_when_the_hub_omits_the_sha() {
+    let root = temp_root("snapshot-dataset");
+    let mock = MockHub::start(vec![
+        (
+            "/api/v1/datasets/acme/demo/revisions".into(),
+            200,
+            br#"{"Data":{"RevisionMap":{"Branches":[{"Revision":"master"}]}}}"#.to_vec(),
+        ),
+        (
+            format!(
+                "/api/v1/datasets/acme/demo/repo/tree?Recursive=True&Revision={COMMIT}&PageNumber=1"
+            ),
+            200,
+            br#"{"Data":{"Files":[{"Path":"train.csv","Size":1}]}}"#.to_vec(),
+        ),
+        (
+            format!("/api/v1/datasets/acme/demo/repo?Revision={COMMIT}&FilePath=train.csv"),
+            200,
+            b"1".to_vec(),
+        ),
+    ]);
+    with_hub(&mock, &root, || {
+        let mut opts = selected(&root, Backend::ModelScope).include(["*.csv"]);
+        opts.kind = RepoKind::Dataset;
+        assert!(
+            fetch(&opts)
+                .unwrap_err()
+                .to_string()
+                .contains("full commit")
+        );
+        let pinned = opts.revision(COMMIT);
+        let local = fetch(&pinned).unwrap();
+        assert!(local.path.starts_with(root.join("cache/datasets")));
+        assert_eq!(modelhub::cached_snapshot(&pinned).unwrap(), Some(local));
+        assert_eq!(mock.requests().len(), 3);
+    });
+    fs::remove_dir_all(root).unwrap();
+}

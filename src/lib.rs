@@ -38,6 +38,9 @@ pub use repos::{CacheSource, RepoHit, RepoKind, RepoStatus};
 /// Result of [`download`].
 pub use unified::DownloadedRepo;
 
+/// Cache-first, single-backend snapshots and local-only lookup.
+pub use unified::snapshot::{Snapshot, SnapshotOptions, cached_snapshot, snapshot};
+
 /// Hub that hosts a repository.
 pub use unified::Backend;
 
