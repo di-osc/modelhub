@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) mod snapshot;
 mod transfer;
 use transfer::Transfer;
 
@@ -329,7 +330,16 @@ fn encode_path(value: &str) -> String {
 
 fn hf_endpoints() -> Vec<String> {
     std::env::var("HF_ENDPOINT").map_or_else(
-        |_| vec![HF_MIRROR.to_owned(), HF_OFFICIAL.to_owned()],
+        |_| {
+            // An implicit third-party mirror must never receive a hub token.
+            if std::env::var_os("HF_TOKEN").is_some()
+                || std::env::var_os("HUGGINGFACE_HUB_TOKEN").is_some()
+            {
+                vec![HF_OFFICIAL.to_owned()]
+            } else {
+                vec![HF_MIRROR.to_owned(), HF_OFFICIAL.to_owned()]
+            }
+        },
         |value| vec![value.trim_end_matches('/').to_owned()],
     )
 }
@@ -406,7 +416,7 @@ async fn huggingface_manifest(
             "{endpoint}/api/{}/{}/revision/{}?blobs=true",
             kind.segment(),
             encode_path(repo_id),
-            encode_path(revision)
+            urlencoding::encode(revision)
         );
         let response = match hf_auth(client.get(url)).send().await {
             Ok(response) => response,
@@ -637,22 +647,28 @@ async fn materialize(
     remote: &RemoteFile,
     repo_id: &str,
     cache_root: &Path,
-    hf_client: &reqwest::Client,
-    ms_client: &reqwest::Client,
+    client: &reqwest::Client,
     progress: &ProgressBar,
 ) -> anyhow::Result<(PathBuf, String, String)> {
     if let Some(hash) = remote.sha256.as_ref() {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid SHA-256 for {}", remote.path);
+        }
         let cached = cache_root.join("blobs").join("sha256").join(hash);
         if cached.is_file() {
             let size = fs::metadata(&cached)?.len();
-            progress.inc(size);
-            let (_, git) = digest_file(&cached, size)?;
-            return Ok((cached, hash.clone(), git));
+            let (actual, git) = digest_file(&cached, size)?;
+            if actual == *hash {
+                progress.inc(size);
+                return Ok((cached, actual, git));
+            }
+            // Leave corrupt hard links untouched until verified replacement
+            // bytes have been downloaded into a separate staging file.
         }
     }
     validate_repo_value("repository path", &remote.path)?;
     announce_source(progress, repo_id, remote);
-    let request = file_request(remote.backend, &remote.url, hf_client, ms_client);
+    let request = file_request(remote.backend, &remote.url, client);
     Transfer::start(
         request,
         remote.backend,
@@ -666,15 +682,10 @@ async fn materialize(
     .await
 }
 
-fn file_request(
-    backend: Backend,
-    url: &str,
-    hf_client: &reqwest::Client,
-    ms_client: &reqwest::Client,
-) -> reqwest::RequestBuilder {
+fn file_request(backend: Backend, url: &str, client: &reqwest::Client) -> reqwest::RequestBuilder {
     match backend {
-        Backend::HuggingFace => hf_auth(hf_client.get(url)),
-        Backend::ModelScope => ms_client.get(url).header(
+        Backend::HuggingFace => hf_auth(client.get(url)),
+        Backend::ModelScope => client.get(url).header(
             crate::modelscope::client::USER_AGENT.0,
             crate::modelscope::client::USER_AGENT.1,
         ),
@@ -691,10 +702,20 @@ fn link_artifact(blob: &Path, target: &Path) -> anyhow::Result<()> {
     match fs::hard_link(blob, target) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => fs::copy(blob, target)
-            .map(|_| ())
-            .with_context(|| format!("failed to materialize {}", target.display())),
+        Err(_) => replace_artifact(blob, target),
     }
+}
+
+// Never copy over a live file: another snapshot may share its inode. A
+// failed copy must leave the final path either intact or absent.
+fn replace_artifact(blob: &Path, target: &Path) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir_in(target.parent().context("missing snapshot directory")?)?;
+    let staged = dir.path().join("file");
+    if fs::hard_link(blob, &staged).is_err() {
+        fs::copy(blob, &staged)?;
+    }
+    fs::rename(staged, target)
+        .with_context(|| format!("failed to materialize {}", target.display()))
 }
 
 /// Bytes a repository download is expected to transfer: the files resolved
@@ -786,7 +807,11 @@ async fn send_first_success(
     let attempts = candidates.len().max(1);
     let requests = futures_util::stream::iter(candidates.into_iter().map(
         |(kind, backend, url)| async move {
-            let request = file_request(backend, &url, hf_client, ms_client);
+            let client = match backend {
+                Backend::HuggingFace => hf_client,
+                Backend::ModelScope => ms_client,
+            };
+            let request = file_request(backend, &url, client);
             let transfer = Transfer::start(request, backend, &url, cache_root, None)
                 .await
                 .with_context(|| url)?;
@@ -808,10 +833,52 @@ async fn send_first_success(
     )
 }
 
+fn publish_record(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(path.parent().context("missing record directory")?)?;
+    temp.write_all(data)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+// A slash is escaped as "--" on disk. Never reuse another repository
+// with the same escaped key. Accept casing aliases only on a volume
+// where both spellings actually resolve to the same directory.
+fn has_repo_marker(root: &Path, repo_id: &str) -> anyhow::Result<bool> {
+    let id = match fs::read_to_string(root.join(crate::repos::MODEL_ID_FILE)) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        id == repo_id
+            || (id.eq_ignore_ascii_case(repo_id)
+                && root.canonicalize()?
+                    == root.with_file_name(id.replace('/', "--")).canonicalize()?),
+        "cached repository ID mismatch"
+    );
+    Ok(true)
+}
+
 /// Write the marker files that let `list` and `clear` identify a repository.
 fn ensure_repo_markers(repo_root: &Path, repo_id: &str) -> anyhow::Result<()> {
     fs::create_dir_all(repo_root)?;
-    fs::write(repo_root.join(".modelhub-model-id"), repo_id)?;
+    if !has_repo_marker(repo_root, repo_id)? {
+        publish_record(
+            &repo_root.join(crate::repos::MODEL_ID_FILE),
+            repo_id.as_bytes(),
+        )?;
+    }
     fs::write(repo_root.join(".modelhub-layout"), "cas-v1")?;
     Ok(())
 }
@@ -1167,10 +1234,8 @@ async fn download_loaded(
     // The source backend is filled in per file by `announce_source`.
     let progress = crate::progress::bar(progress, repo_id.to_owned(), Some(total));
     for (hf_file, ms_file) in git_comparisons {
-        let (blob, sha256, git) = materialize(
-            &ms_file, repo_id, cache_root, hf_client, ms_client, &progress,
-        )
-        .await?;
+        let (blob, sha256, git) =
+            materialize(&ms_file, repo_id, cache_root, ms_client, &progress).await?;
         let ms_target = safe_path(
             &snapshot_root(
                 &repo_root,
@@ -1222,8 +1287,10 @@ async fn download_loaded(
                 &artifact.remote,
                 &repo_id,
                 &cache_root,
-                &hf_client,
-                &ms_client,
+                match artifact.remote.backend {
+                    Backend::HuggingFace => &hf_client,
+                    Backend::ModelScope => &ms_client,
+                },
                 &progress,
             )
             .await?;

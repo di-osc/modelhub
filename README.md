@@ -103,9 +103,22 @@ modelhub upload org/name ./output --repo-type model --private --include '*.safet
 - `--revision/-r <branch>` 指定目标分支/版本(默认 HF `main`、ModelScope `master`)。HF 上分支不存在会**自动从 `main` 创建**;ModelScope 的 revision 是从 master 派生的 tag,建议先传 `master` 再打 tag。
 - HF 的 Xet 存储模式暂不支持,遇到会明确报错并提示改用 `huggingface-cli`。
 
+## 按需下载固定版本
+
+`snapshot` 只访问指定后端，默认选择模型。传入 `--repo-type dataset` 可选择数据集。命令成功后输出本地快照目录。
+
+```bash
+modelhub snapshot org/name --backend huggingface --include config.json --include '*.safetensors' --exclude 'experiments/**'
+modelhub snapshot org/name --backend huggingface --include config.json --offline
+```
+
+首次成功后，分支或标签在当前缓存中固定到具体提交。后续可以追加文件，已下载的文件会保留在同一目录。需要切换版本时可传入 `--revision <完整提交号>`。如果 ModelScope 没有提供分支或标签的提交号，请直接指定完整提交号。
+
+每条 `--include` 都要匹配至少一个仓库相对路径，省略时选择全部。`--exclude` 最后生效。下载沿用现有的断点续传与内容缓存。`--offline` 仅核对所选文件是否存在、大小是否一致。`list --check` 仍按整仓清单检查，首次部分下载会显示为 `incomplete`。如果已有另一提交的整仓清单，保留该清单，新提交的文件通过 `snapshot --offline` 单独检查。
+
 ## 库 API
 
-四个子命令都有对应的库函数,`download` / `check` 是 async,`list` / `clear` 是同步;它们返回结构化数据,不直接打印。
+库函数返回结构化数据。下载和在线检查需要异步运行时，本地快照查询可以同步调用。
 
 ```rust
 use modelhub::{CheckOptions, ClearOptions, DownloadOptions, ListOptions, RepoStatus};
@@ -124,6 +137,12 @@ options.file = Some("README.md".to_owned());
 options.kind = Some(modelhub::RepoKind::Dataset);
 options.backend = Some(modelhub::Backend::ModelScope);
 let downloaded = runtime.block_on(modelhub::download(&options))?;
+
+// 首次下载并固定版本。files 只列出本次选择的文件。
+let selection = modelhub::SnapshotOptions::new("org/name", modelhub::Backend::ModelScope)
+    .include(["config.json", "*.safetensors"]);
+let snapshot = runtime.block_on(modelhub::snapshot(&selection))?;
+let cached = modelhub::cached_snapshot(&selection)?; // 缺少缓存时返回 None
 
 // 校验并为原生缓存生成清单
 let checked = runtime.block_on(modelhub::check(&CheckOptions::default()))?;

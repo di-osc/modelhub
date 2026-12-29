@@ -291,14 +291,19 @@ impl<'a> Transfer<'a> {
         let dir = cache_root.join("blobs").join("sha256");
         fs::create_dir_all(&dir)?;
         let blob = dir.join(&sha256);
-        if blob.is_file() {
+        // A pre-existing blob can itself be a damaged snapshot hard link.
+        // Only discard verified staging bytes when the old content matches.
+        let intact = || -> anyhow::Result<bool> {
+            Ok(blob.is_file() && super::digest_file(&blob, blob.metadata()?.len())?.0 == sha256)
+        };
+        if intact()? {
             fs::remove_file(&self.staging.path)?;
         } else {
             // Windows can report a rename failure when a concurrent transfer
             // has already published the same content-addressed blob.
             match fs::rename(&self.staging.path, &blob) {
                 Ok(()) => {}
-                Err(_) if blob.is_file() => fs::remove_file(&self.staging.path)?,
+                Err(_) if intact()? => fs::remove_file(&self.staging.path)?,
                 Err(error) => return Err(error).context("publishing verified download"),
             }
         }
